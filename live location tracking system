@@ -1,0 +1,563 @@
+import numpy as np
+import pandas as pd
+import tensorflow as tf
+from tensorflow.keras.models import Sequential, Model
+from tensorflow.keras.layers import Conv2D, MaxPooling2D, Dense, Dropout, Flatten, Input, LSTM, Conv1D, MaxPooling1D
+from tensorflow.keras.optimizers import Adam
+from tensorflow.keras.callbacks import EarlyStopping, ModelCheckpoint
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler, LabelEncoder
+from sklearn.metrics import mean_squared_error, accuracy_score, classification_report
+import cv2
+from datetime import datetime, timedelta
+import json
+import socket
+import threading
+import time
+
+# =============================================================================
+# 1. DATA PREPROCESSING FOR LOCATION TRACKING
+# =============================================================================
+
+class LocationDataPreprocessor:
+    def __init__(self):
+        self.scaler = StandardScaler()
+        self.label_encoder = LabelEncoder()
+        
+    def create_synthetic_wifi_data(self, n_samples=10000):
+        """Create synthetic WiFi signal strength data for indoor positioning"""
+        np.random.seed(42)
+        
+        # Simulate building with 5 floors and multiple access points
+        floors = np.random.randint(0, 5, n_samples)
+        x_coords = np.random.uniform(0, 100, n_samples)  # meters
+        y_coords = np.random.uniform(0, 50, n_samples)   # meters
+        
+        # Simulate WiFi access points (6 APs with known positions)
+        ap_positions = [
+            (10, 10, 0), (90, 10, 0), (10, 40, 0), (90, 40, 0),  # Floor 0
+            (50, 25, 2), (50, 25, 4)  # Floors 2 and 4
+        ]
+        
+        wifi_signals = []
+        for i in range(n_samples):
+            signals = []
+            user_pos = (x_coords[i], y_coords[i], floors[i])
+            
+            for ap_pos in ap_positions:
+                # Calculate distance-based signal strength with noise
+                distance = np.sqrt(
+                    (user_pos[0] - ap_pos[0])**2 + 
+                    (user_pos[1] - ap_pos[1])**2 + 
+                    (user_pos[2] - ap_pos[2])**2 * 3  # Floor penalty
+                )
+                
+                # Signal strength formula (simplified)
+                signal_strength = -30 - 20 * np.log10(max(distance, 1)) + np.random.normal(0, 5)
+                signal_strength = max(-100, min(signal_strength, -20))  # Clamp values
+                signals.append(signal_strength)
+            
+            wifi_signals.append(signals)
+        
+        return np.array(wifi_signals), floors, x_coords, y_coords
+    
+    def create_sensor_data(self, n_samples=10000, sequence_length=50):
+        """Create synthetic sensor data (accelerometer, gyroscope, magnetometer)"""
+        np.random.seed(42)
+        
+        sensor_data = []
+        labels = []
+        
+        for i in range(n_samples):
+            # Simulate different movement patterns
+            movement_type = np.random.choice(['walking', 'running', 'stairs', 'elevator'])
+            
+            if movement_type == 'walking':
+                acc_x = np.random.normal(0, 2, sequence_length)
+                acc_y = np.random.normal(0, 2, sequence_length)
+                acc_z = np.random.normal(9.8, 1, sequence_length)
+                gyro_pattern = 0.5
+            elif movement_type == 'running':
+                acc_x = np.random.normal(0, 4, sequence_length)
+                acc_y = np.random.normal(0, 4, sequence_length)
+                acc_z = np.random.normal(9.8, 3, sequence_length)
+                gyro_pattern = 1.5
+            elif movement_type == 'stairs':
+                acc_x = np.random.normal(0, 3, sequence_length)
+                acc_y = np.random.normal(2, 3, sequence_length)  # Vertical movement
+                acc_z = np.random.normal(9.8, 2, sequence_length)
+                gyro_pattern = 1.0
+            else:  # elevator
+                acc_x = np.random.normal(0, 0.5, sequence_length)
+                acc_y = np.random.normal(0, 0.5, sequence_length)
+                acc_z = np.random.normal(9.8 + np.random.uniform(-2, 2), 0.5, sequence_length)
+                gyro_pattern = 0.1
+            
+            gyro_x = np.random.normal(0, gyro_pattern, sequence_length)
+            gyro_y = np.random.normal(0, gyro_pattern, sequence_length)
+            gyro_z = np.random.normal(0, gyro_pattern, sequence_length)
+            
+            # Combine all sensors
+            sequence = np.column_stack([acc_x, acc_y, acc_z, gyro_x, gyro_y, gyro_z])
+            sensor_data.append(sequence)
+            labels.append(movement_type)
+        
+        return np.array(sensor_data), np.array(labels)
+
+# =============================================================================
+# 2. CNN MODEL FOR WIFI-BASED POSITIONING
+# =============================================================================
+
+class WiFiPositioningCNN:
+    def __init__(self, input_shape):
+        self.input_shape = input_shape
+        self.model = None
+        self.history = None
+    
+    def build_model(self, output_type='regression'):
+        """Build CNN model for WiFi fingerprinting"""
+        model = Sequential([
+            Dense(128, activation='relu', input_shape=self.input_shape),
+            Dropout(0.3),
+            Dense(64, activation='relu'),
+            Dropout(0.3),
+            Dense(32, activation='relu'),
+            Dropout(0.2)
+        ])
+        
+        if output_type == 'regression':
+            # For coordinate prediction
+            model.add(Dense(3, activation='linear'))  # x, y, floor
+            model.compile(
+                optimizer=Adam(learning_rate=0.001),
+                loss='mse',
+                metrics=['mae']
+            )
+        else:
+            # For floor classification
+            model.add(Dense(5, activation='softmax'))  # 5 floors
+            model.compile(
+                optimizer=Adam(learning_rate=0.001),
+                loss='sparse_categorical_crossentropy',
+                metrics=['accuracy']
+            )
+        
+        self.model = model
+        return model
+    
+    def train(self, X_train, y_train, X_val, y_val, epochs=100, batch_size=32):
+        """Train the WiFi positioning model"""
+        callbacks = [
+            EarlyStopping(patience=10, restore_best_weights=True),
+            ModelCheckpoint('best_wifi_model.h5', save_best_only=True)
+        ]
+        
+        self.history = self.model.fit(
+            X_train, y_train,
+            validation_data=(X_val, y_val),
+            epochs=epochs,
+            batch_size=batch_size,
+            callbacks=callbacks,
+            verbose=1
+        )
+        
+        return self.history
+    
+    def predict_location(self, wifi_signals):
+        """Predict location from WiFi signals"""
+        return self.model.predict(wifi_signals)
+
+# =============================================================================
+# 3. CNN + LSTM FOR SENSOR-BASED TRACKING
+# =============================================================================
+
+class SensorTrackingCNN:
+    def __init__(self, input_shape):
+        self.input_shape = input_shape
+        self.model = None
+        self.history = None
+    
+    def build_model(self):
+        """Build CNN-LSTM model for sensor-based activity recognition"""
+        model = Sequential([
+            # 1D CNN layers for feature extraction
+            Conv1D(64, 3, activation='relu', input_shape=self.input_shape),
+            Conv1D(64, 3, activation='relu'),
+            Dropout(0.5),
+            MaxPooling1D(2),
+            
+            Conv1D(128, 3, activation='relu'),
+            Conv1D(128, 3, activation='relu'),
+            Dropout(0.5),
+            MaxPooling1D(2),
+            
+            # LSTM for temporal modeling
+            LSTM(100, return_sequences=True),
+            Dropout(0.5),
+            LSTM(50),
+            Dropout(0.5),
+            
+            # Classification layers
+            Dense(50, activation='relu'),
+            Dense(4, activation='softmax')  # 4 activity types
+        ])
+        
+        model.compile(
+            optimizer=Adam(learning_rate=0.001),
+            loss='sparse_categorical_crossentropy',
+            metrics=['accuracy']
+        )
+        
+        self.model = model
+        return model
+    
+    def train(self, X_train, y_train, X_val, y_val, epochs=50, batch_size=32):
+        """Train the sensor tracking model"""
+        callbacks = [
+            EarlyStopping(patience=10, restore_best_weights=True),
+            ModelCheckpoint('best_sensor_model.h5', save_best_only=True)
+        ]
+        
+        self.history = self.model.fit(
+            X_train, y_train,
+            validation_data=(X_val, y_val),
+            epochs=epochs,
+            batch_size=batch_size,
+            callbacks=callbacks,
+            verbose=1
+        )
+        
+        return self.history
+
+# =============================================================================
+# 4. REAL-TIME LOCATION TRACKING SYSTEM
+# =============================================================================
+
+class LiveLocationTracker:
+    def __init__(self, wifi_model, sensor_model):
+        self.wifi_model = wifi_model
+        self.sensor_model = sensor_model
+        self.current_location = {'x': 0, 'y': 0, 'floor': 0}
+        self.tracking_active = False
+        self.location_history = []
+    
+    def start_tracking(self):
+        """Start live location tracking"""
+        self.tracking_active = True
+        tracking_thread = threading.Thread(target=self._tracking_loop)
+        tracking_thread.daemon = True
+        tracking_thread.start()
+        print("Live tracking started!")
+    
+    def stop_tracking(self):
+        """Stop live location tracking"""
+        self.tracking_active = False
+        print("Live tracking stopped!")
+    
+    def _tracking_loop(self):
+        """Main tracking loop (simulated)"""
+        while self.tracking_active:
+            # Simulate getting real sensor data
+            wifi_data = self._get_wifi_signals()
+            sensor_data = self._get_sensor_data()
+            
+            # Predict location using WiFi
+            if wifi_data is not None:
+                location_pred = self.wifi_model.predict_location(wifi_data.reshape(1, -1))
+                self.current_location = {
+                    'x': float(location_pred[0][0]),
+                    'y': float(location_pred[0][1]),
+                    'floor': int(round(location_pred[0][2])),
+                    'timestamp': datetime.now().isoformat()
+                }
+            
+            # Predict activity using sensors
+            if sensor_data is not None:
+                activity_pred = self.sensor_model.model.predict(sensor_data.reshape(1, 50, 6))
+                activity_classes = ['walking', 'running', 'stairs', 'elevator']
+                predicted_activity = activity_classes[np.argmax(activity_pred)]
+                self.current_location['activity'] = predicted_activity
+            
+            # Store in history
+            self.location_history.append(self.current_location.copy())
+            
+            # Keep only last 100 locations
+            if len(self.location_history) > 100:
+                self.location_history.pop(0)
+            
+            # Print current location (in real app, this would be sent to dashboard)
+            print(f"Current Location: {self.current_location}")
+            
+            time.sleep(1)  # Update every second
+    
+    def _get_wifi_signals(self):
+        """Simulate getting WiFi signals from device"""
+        # In real implementation, this would interface with WiFi hardware
+        return np.random.normal(-60, 10, 6)  # 6 access points
+    
+    def _get_sensor_data(self):
+        """Simulate getting sensor data from device"""
+        # In real implementation, this would interface with accelerometer/gyroscope
+        return np.random.normal([0, 0, 9.8, 0, 0, 0], [2, 2, 1, 1, 1, 1], (50, 6))
+    
+    def get_current_location(self):
+        """Get current location"""
+        return self.current_location
+    
+    def get_location_history(self):
+        """Get location history"""
+        return self.location_history
+
+# =============================================================================
+# 5. VISUALIZATION AND DASHBOARD
+# =============================================================================
+
+class LocationDashboard:
+    def __init__(self, tracker):
+        self.tracker = tracker
+    
+    def plot_location_history(self):
+        """Plot location history on building map"""
+        history = self.tracker.get_location_history()
+        if not history:
+            print("No location history available")
+            return
+        
+        fig, axes = plt.subplots(2, 3, figsize=(15, 10))
+        fig.suptitle('Live Location Tracking Dashboard', fontsize=16)
+        
+        # Plot for each floor
+        floors = [0, 1, 2, 3, 4]
+        for i, floor in enumerate(floors):
+            if i >= 6:  # Only 6 subplots available
+                break
+            
+            ax = axes[i//3, i%3]
+            floor_history = [loc for loc in history if loc.get('floor') == floor]
+            
+            if floor_history:
+                x_coords = [loc['x'] for loc in floor_history]
+                y_coords = [loc['y'] for loc in floor_history]
+                
+                ax.scatter(x_coords, y_coords, alpha=0.6, s=10)
+                ax.plot(x_coords, y_coords, alpha=0.3)
+                
+                # Mark current location if on this floor
+                current = self.tracker.get_current_location()
+                if current.get('floor') == floor:
+                    ax.scatter(current['x'], current['y'], color='red', s=100, marker='*', label='Current')
+                    ax.legend()
+            
+            ax.set_xlim(0, 100)
+            ax.set_ylim(0, 50)
+            ax.set_title(f'Floor {floor}')
+            ax.set_xlabel('X coordinate (m)')
+            ax.set_ylabel('Y coordinate (m)')
+            ax.grid(True, alpha=0.3)
+        
+        # Remove unused subplot
+        if len(floors) < 6:
+            axes[1, 2].remove()
+        
+        plt.tight_layout()
+        plt.show()
+    
+    def plot_activity_timeline(self):
+        """Plot activity recognition timeline"""
+        history = self.tracker.get_location_history()
+        if not history:
+            return
+        
+        activities = [loc.get('activity', 'unknown') for loc in history[-20:]]  # Last 20 points
+        timestamps = range(len(activities))
+        
+        plt.figure(figsize=(12, 4))
+        colors = {'walking': 'blue', 'running': 'red', 'stairs': 'green', 'elevator': 'orange'}
+        
+        for i, activity in enumerate(activities):
+            color = colors.get(activity, 'gray')
+            plt.scatter(i, 0, c=color, s=100, alpha=0.7, label=activity)
+        
+        plt.yticks([])
+        plt.xlabel('Time Steps')
+        plt.title('Activity Recognition Timeline')
+        
+        # Remove duplicate labels
+        handles, labels = plt.gca().get_legend_handles_labels()
+        by_label = dict(zip(labels, handles))
+        plt.legend(by_label.values(), by_label.keys())
+        
+        plt.tight_layout()
+        plt.show()
+
+# =============================================================================
+# 6. MAIN EXECUTION AND DEMONSTRATION
+# =============================================================================
+
+def main():
+    print("=" * 70)
+    print("LIVE LOCATION TRACKING WITH CNN AND MACHINE LEARNING")
+    print("=" * 70)
+    
+    # Initialize data preprocessor
+    preprocessor = LocationDataPreprocessor()
+    
+    # 1. Create and prepare WiFi positioning data
+    print("\n1. Preparing WiFi positioning data...")
+    wifi_signals, floors, x_coords, y_coords = preprocessor.create_synthetic_wifi_data(5000)
+    
+    # Prepare targets for coordinate regression
+    coordinates = np.column_stack([x_coords, y_coords, floors])
+    
+    # Split data
+    X_wifi_train, X_wifi_test, y_coord_train, y_coord_test = train_test_split(
+        wifi_signals, coordinates, test_size=0.2, random_state=42
+    )
+    
+    X_wifi_train, X_wifi_val, y_coord_train, y_coord_val = train_test_split(
+        X_wifi_train, y_coord_train, test_size=0.2, random_state=42
+    )
+    
+    # 2. Build and train WiFi positioning model
+    print("\n2. Building WiFi positioning CNN...")
+    wifi_model = WiFiPositioningCNN(input_shape=(6,))  # 6 WiFi access points
+    wifi_model.build_model(output_type='regression')
+    
+    print("Training WiFi positioning model...")
+    wifi_history = wifi_model.train(X_wifi_train, y_coord_train, X_wifi_val, y_coord_val, epochs=50, batch_size=32)
+    
+    # Evaluate WiFi model
+    wifi_predictions = wifi_model.predict_location(X_wifi_test)
+    wifi_mse = mean_squared_error(y_coord_test, wifi_predictions)
+    print(f"WiFi Positioning MSE: {wifi_mse:.4f}")
+    
+    # 3. Create and prepare sensor data
+    print("\n3. Preparing sensor data...")
+    sensor_data, activity_labels = preprocessor.create_sensor_data(3000, sequence_length=50)
+    
+    # Encode activity labels
+    label_encoder = LabelEncoder()
+    encoded_labels = label_encoder.fit_transform(activity_labels)
+    
+    # Split sensor data
+    X_sensor_train, X_sensor_test, y_activity_train, y_activity_test = train_test_split(
+        sensor_data, encoded_labels, test_size=0.2, random_state=42
+    )
+    
+    X_sensor_train, X_sensor_val, y_activity_train, y_activity_val = train_test_split(
+        X_sensor_train, y_activity_train, test_size=0.2, random_state=42
+    )
+    
+    # 4. Build and train sensor tracking model
+    print("\n4. Building sensor tracking CNN-LSTM...")
+    sensor_model = SensorTrackingCNN(input_shape=(50, 6))  # 50 timesteps, 6 sensors
+    sensor_model.build_model()
+    
+    print("Training sensor tracking model...")
+    sensor_history = sensor_model.train(X_sensor_train, y_activity_train, X_sensor_val, y_activity_val, epochs=30, batch_size=32)
+    
+    # Evaluate sensor model
+    sensor_predictions = sensor_model.model.predict(X_sensor_test)
+    sensor_accuracy = accuracy_score(y_activity_test, np.argmax(sensor_predictions, axis=1))
+    print(f"Sensor Activity Recognition Accuracy: {sensor_accuracy:.4f}")
+    
+    # 5. Plot training histories
+    print("\n5. Plotting training histories...")
+    
+    # WiFi model history
+    plt.figure(figsize=(15, 5))
+    
+    plt.subplot(1, 3, 1)
+    plt.plot(wifi_history.history['loss'], label='Training Loss')
+    plt.plot(wifi_history.history['val_loss'], label='Validation Loss')
+    plt.title('WiFi Positioning Model Loss')
+    plt.xlabel('Epoch')
+    plt.ylabel('MSE')
+    plt.legend()
+    
+    # Sensor model history
+    plt.subplot(1, 3, 2)
+    plt.plot(sensor_history.history['loss'], label='Training Loss')
+    plt.plot(sensor_history.history['val_loss'], label='Validation Loss')
+    plt.title('Sensor Model Loss')
+    plt.xlabel('Epoch')
+    plt.ylabel('Loss')
+    plt.legend()
+    
+    plt.subplot(1, 3, 3)
+    plt.plot(sensor_history.history['accuracy'], label='Training Accuracy')
+    plt.plot(sensor_history.history['val_accuracy'], label='Validation Accuracy')
+    plt.title('Sensor Model Accuracy')
+    plt.xlabel('Epoch')
+    plt.ylabel('Accuracy')
+    plt.legend()
+    
+    plt.tight_layout()
+    plt.show()
+    
+    # 6. Demonstrate live tracking
+    print("\n6. Starting live location tracking simulation...")
+    
+    # Create live tracker
+    tracker = LiveLocationTracker(wifi_model, sensor_model)
+    
+    # Create dashboard
+    dashboard = LocationDashboard(tracker)
+    
+    # Start tracking (simulate for a few seconds)
+    tracker.start_tracking()
+    
+    # Let it run for a bit
+    print("Tracking for 10 seconds...")
+    time.sleep(10)
+    
+    # Stop tracking
+    tracker.stop_tracking()
+    
+    # Show dashboard
+    print("\n7. Displaying location dashboard...")
+    dashboard.plot_location_history()
+    dashboard.plot_activity_timeline()
+    
+    # 8. Print summary statistics
+    print("\n8. Summary Statistics:")
+    history = tracker.get_location_history()
+    if history:
+        floors_visited = set([loc.get('floor', 0) for loc in history])
+        activities_detected = set([loc.get('activity', 'unknown') for loc in history])
+        
+        print(f"Total location updates: {len(history)}")
+        print(f"Floors visited: {floors_visited}")
+        print(f"Activities detected: {activities_detected}")
+        
+        # Calculate movement distance
+        total_distance = 0
+        for i in range(1, len(history)):
+            prev_loc = history[i-1]
+            curr_loc = history[i]
+            distance = np.sqrt(
+                (curr_loc['x'] - prev_loc['x'])**2 + 
+                (curr_loc['y'] - prev_loc['y'])**2
+            )
+            total_distance += distance
+        
+        print(f"Total distance traveled: {total_distance:.2f} meters")
+    
+    print("\n" + "=" * 70)
+    print("SYSTEM FEATURES:")
+    print("=" * 70)
+    print("✓ WiFi fingerprinting for indoor positioning")
+    print("✓ Sensor fusion for activity recognition")
+    print("✓ Real-time location tracking")
+    print("✓ Multi-floor building support")
+    print("✓ Live dashboard visualization")
+    print("✓ Historical location data")
+    print("✓ Activity pattern analysis")
+    print("✓ Scalable CNN architecture")
+    
+    return wifi_model, sensor_model, tracker
+
+if __name__ == "__main__":
+    wifi_model, sensor_model, tracker = main()
